@@ -2,6 +2,9 @@ package vuln
 
 import (
 	"bufio"
+	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -44,54 +47,98 @@ var DefaultRules = []Rule{
 	},
 }
 
+// Structural findings: the scanner never follows or silently skips what it cannot read.
+const (
+	RuleSymlink    = "SKW-100"
+	RuleNonRegular = "SKW-101"
+	RuleTooLarge   = "SKW-102"
+)
+
+// MaxScanBytes is the largest file the scanner reads; a bigger text file is reported (SKW-102) instead of skipped.
+const MaxScanBytes = 8 << 20
+
+var scanExt = map[string]bool{
+	".md": true, ".yaml": true, ".yml": true, ".json": true, ".txt": true, ".sh": true,
+	".py": true, ".js": true, ".ts": true, ".toml": true, ".bash": true, "": true,
+}
+
+// ScanDirectory scans every file below dirPath, including dot-directories (a hidden directory is part of the
+// deployed tree and of its digest, so it is part of the attack surface). Symlinks are not followed and are reported.
 func ScanDirectory(dirPath string) ([]Finding, error) {
 	var findings []Finding
+	root, err := filepath.Abs(dirPath)
+	if err != nil {
+		return nil, err
+	}
+	if fi, err := os.Stat(root); err != nil {
+		return nil, err
+	} else if !fi.IsDir() {
+		return nil, fmt.Errorf("%s is not a directory", dirPath)
+	}
 
-	err := filepath.Walk(dirPath, func(path string, info os.FileInfo, err error) error {
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if info.IsDir() {
-			if strings.HasPrefix(info.Name(), ".") && info.Name() != "." {
-				return filepath.SkipDir
-			}
+		if path == root || d.IsDir() {
 			return nil
 		}
-
-		// Only scan text files
-		ext := strings.ToLower(filepath.Ext(path))
-		if ext != ".md" && ext != ".yaml" && ext != ".yml" && ext != ".json" && ext != ".txt" && ext != ".sh" {
-			return nil
+		rel, _ := filepath.Rel(root, path)
+		rel = filepath.ToSlash(rel)
+		structural := func(rule, sev, desc string) {
+			findings = append(findings, Finding{RuleID: rule, Severity: sev, FilePath: rel, Description: desc})
 		}
-
-		f, err := os.Open(path)
+		info, err := d.Info()
 		if err != nil {
 			return err
 		}
-		defer f.Close()
+		switch {
+		case info.Mode()&os.ModeSymlink != 0:
+			structural(RuleSymlink, "HIGH", "Symlink in skill tree (not followed; skil/skrun refuse symlinks)")
+			return nil
+		case !info.Mode().IsRegular():
+			structural(RuleNonRegular, "HIGH", "Non-regular file in skill tree")
+			return nil
+		}
+		if !scanExt[strings.ToLower(filepath.Ext(path))] {
+			return nil
+		}
+		if info.Size() > MaxScanBytes {
+			structural(RuleTooLarge, "MEDIUM", "File larger than the scan limit was not scanned")
+			return nil
+		}
+		ff, err := scanFile(path, rel)
+		findings = append(findings, ff...)
+		return err
+	})
+	return findings, err
+}
 
-		scanner := bufio.NewScanner(f)
-		lineNum := 0
-		rel, _ := filepath.Rel(dirPath, path)
-
-		for scanner.Scan() {
+func scanFile(path, rel string) ([]Finding, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var out []Finding
+	r := bufio.NewReaderSize(io.LimitReader(f, MaxScanBytes+1), 64<<10)
+	lineNum := 0
+	for {
+		// ReadString has no line length limit: a very long line cannot hide a pattern the way bufio.Scanner's token cap would
+		line, err := r.ReadString('\n')
+		if line != "" {
 			lineNum++
-			line := scanner.Text()
 			for _, rule := range DefaultRules {
 				if rule.Pattern.MatchString(line) {
-					findings = append(findings, Finding{
-						RuleID:      rule.ID,
-						Severity:    rule.Severity,
-						FilePath:    rel,
-						LineNumber:  lineNum,
-						Description: rule.Description,
-					})
+					out = append(out, Finding{RuleID: rule.ID, Severity: rule.Severity, FilePath: rel, LineNumber: lineNum, Description: rule.Description})
 				}
 			}
 		}
-
-		return scanner.Err()
-	})
-
-	return findings, err
+		if err == io.EOF {
+			return out, nil
+		}
+		if err != nil {
+			return out, err
+		}
+	}
 }
