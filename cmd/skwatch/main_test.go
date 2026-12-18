@@ -12,6 +12,8 @@ import (
 
 const goldenDigest = "sha256:0dc5d8a2fb332ca98a49a9d5ec09d1bf0c87a6e85a9c9ebac74e35ffdb6f45c8"
 
+const pkgDigest = "sha256:b875cc1f70dfe77f7626fddda0cc7315643d851169cdf09a104d6233e0888ff5"
+
 func goldenTree(t *testing.T) string {
 	t.Helper()
 	d := t.TempDir()
@@ -38,7 +40,7 @@ func TestDriftExitCodesAndAlerts(t *testing.T) {
 	d := goldenTree(t)
 	alerts := filepath.Join(t.TempDir(), "a.jsonl")
 
-	if rc, out, _ := do("drift", "--path", d, "--expected", goldenDigest, "--alert-file", alerts); rc != exitOK || !strings.Contains(out, `"has_drift": false`) {
+	if rc, out, _ := do("drift", "--path", d, "--expected", goldenDigest, "--alert-file", alerts, "--package-digest", pkgDigest); rc != exitOK || !strings.Contains(out, `"has_drift": false`) {
 		t.Fatalf("clean: rc=%d %s", rc, out)
 	}
 	if _, err := os.Stat(alerts); err == nil {
@@ -46,12 +48,14 @@ func TestDriftExitCodesAndAlerts(t *testing.T) {
 	}
 
 	_ = os.WriteFile(filepath.Join(d, "SKILL.md"), []byte("tampered"), 0o644)
-	rc, out, _ := do("drift", "--path", d, "--expected", goldenDigest, "--alert-file", alerts, "--alert-stdout")
+	// WP8: the alert is a skillchain.security-event/v1 drift_detected event (the withdrawn skwatch.event/v1 "kind":"drift" is no longer
+	// emitted); its subject is the package digest, so an alerting drift check names it.
+	rc, out, _ := do("drift", "--path", d, "--expected", goldenDigest, "--alert-file", alerts, "--alert-stdout", "--package-digest", pkgDigest)
 	if rc != exitFinding {
 		t.Fatalf("drift: rc=%d", rc)
 	}
 	b, _ := os.ReadFile(alerts)
-	if !strings.Contains(string(b), `"kind":"drift"`) || !strings.Contains(out, `"kind":"drift"`) {
+	if !strings.Contains(string(b), `"kind":"drift_detected"`) || !strings.Contains(out, `"kind":"drift_detected"`) {
 		t.Fatalf("drift not emitted: file=%q out=%q", b, out)
 	}
 }

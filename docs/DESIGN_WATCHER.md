@@ -1,6 +1,21 @@
 # Design: continuous watcher (M-W2) and signed events with a quarantine requester (M-W3)
 
-Status: **design only, no code**. skwatch today is a one-shot CLI (see README, Maturity). This document fixes the contracts so the two follow-up PRs can be reviewed against them. Source plan: `docs/architecture/skill-lifecycle-e2e-plan.md` section 3.2 (ADP PR #122). ADP requirements: ADP-E07-R012 (drift/threat monitoring of deployed digests), ADP-E07-R013 (security event to SIEM/ADP), ADP-E07-R014 and R027 (revocation stops runs; here: the quarantine request that triggers it), ADP-E07-R030 (no alpha tool as sole gatekeeper).
+Status: **implemented in WP8 (v0.3.0) with the changes below; the README is authoritative.** Differences from this design, decided by the
+skillspec contracts that came after it:
+
+- Events use skillspec `skillchain.security-event/v1` (payload type `application/vnd.skillchain.security-event.v1+json`), the body ADP's
+  Security Center accepts. The `skwatch.event/v1` format in the M-W3 section is **withdrawn** (ADP refuses it with 422). Only the kinds ADP
+  declares for skwatch are sent (`drift_detected`, `skill_revoked`); `threat`, `resolved`, `inventory_unavailable` and `enforcement_suspended`
+  have no ADP kind and are reported in the status file and the log, not as events.
+- Severities are ADP's (`INFO`, `WARNING`, `ERROR`, `CRITICAL`).
+- Inventory: the skpm lockfile (v2 `tree_digest`) plus skpm's out-of-tree markers (`.skpm/installed/<name>.json`). The skgate `/decisions`
+  and skrun receipt sources are not implemented.
+- Revocations and quarantines come from skgate's signed revocation feed (`pkg/revfeed`), fail closed when stale; "already quarantined" is
+  read from the feed instead of `GET /api/v1/quarantines`.
+- Quarantine requests carry the tenant (skgate tenant scoping). The skrun abort is skgate's existing status recheck; skwatch signals no runner.
+- The original design text follows for reference.
+
+Original status: design only, no code. This document fixes the contracts so the two follow-up PRs can be reviewed against them. Source plan: `docs/architecture/skill-lifecycle-e2e-plan.md` section 3.2 (ADP PR #122). ADP requirements: ADP-E07-R012 (drift/threat monitoring of deployed digests), ADP-E07-R013 (security event to SIEM/ADP), ADP-E07-R014 and R027 (revocation stops runs; here: the quarantine request that triggers it), ADP-E07-R030 (no alpha tool as sole gatekeeper).
 
 ## M-W2: `skwatch watch`
 

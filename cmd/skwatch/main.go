@@ -12,10 +12,11 @@ import (
 
 	"github.com/domehahn/skwatch/pkg/alert"
 	"github.com/domehahn/skwatch/pkg/drift"
+	"github.com/domehahn/skwatch/pkg/event"
 	"github.com/domehahn/skwatch/pkg/vuln"
 )
 
-const version = "0.2.0"
+const version = "0.3.0"
 
 // Exit codes.
 const (
@@ -24,6 +25,7 @@ const (
 	exitFinding    = 2 // findings or drift detected
 	exitAlertFail  = 3 // clean verdict, but an alert sink failed
 	exitBothFailed = 4 // findings or drift detected AND an alert sink failed
+	exitUnknown    = 5 // watch --once: no finding, but the revocation state is stale or unknown (fail closed: not clean)
 )
 
 func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
@@ -41,6 +43,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return handleScan(args[1:], stdout, stderr)
 	case "drift":
 		return handleDrift(args[1:], stdout, stderr)
+	case "watch":
+		return handleWatch(args[1:], stdout, stderr)
+	case "verify-event":
+		return handleVerifyEvent(args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown command: %s\n", args[0])
 		usage(stderr)
@@ -49,11 +55,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 }
 
 func usage(w io.Writer) {
-	fmt.Fprintln(w, `skwatch - one-shot drift and threat checks for deployed AI agent skills (prototype, no continuous mode yet)
+	fmt.Fprintln(w, `skwatch - drift, revocation and threat checks for deployed AI agent skills
 
 Usage:
+  skwatch watch --project-dir <dir> --spool <dir> --state <file> (--sign-key-file <f> | --sign-transit-addr <url>) \
+                (--revocation-feed <url> --feed-gate-id <id> --feed-key-file <f> | --no-revocation-feed) [--once] [...]
+                (skwatch watch -h lists every flag)
+  skwatch drift --path <dir> --expected <sha256:...> [--package-digest <sha256:...>] [alert flags]
   skwatch scan  --path <dir> [alert flags]
-  skwatch drift --path <dir> --expected <sha256:...> [alert flags]
+  skwatch verify-event --key <hex public key file> [--key ...] <envelope.json>
   skwatch version
 
 Alert flags:
@@ -62,7 +72,11 @@ Alert flags:
   --webhook <url>             POST the event (redirects are not followed)
   --webhook-token-env <VAR>   environment variable holding a bearer token (never a flag value)
 
-Exit codes: 0 clean, 1 error, 2 findings/drift, 3 alert delivery failed, 4 findings/drift and alert delivery failed`)
+drift alerts are skillchain.security-event/v1 bodies (kind drift_detected; --package-digest required with an alert flag), or
+their DSSE envelope with --sign-key-file. scan alerts use the withdrawn, unsigned skwatch.event/v1 format (local only; ADP has no threat kind).
+
+Exit codes: 0 clean, 1 error, 2 findings/drift, 3 alert delivery failed, 4 findings/drift and alert delivery failed,
+            5 (watch --once) revocation state stale or unknown: fail closed`)
 }
 
 type alertFlags struct {
@@ -152,6 +166,9 @@ func handleScan(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintln(stdout, string(out))
 	delivered := true
 	if len(findings) > 0 {
+		if len(d.Sinks) > 0 {
+			fmt.Fprintln(stderr, "note: scan alerts use the withdrawn, unsigned skwatch.event/v1 format (local notification only; ADP declares no threat kind)")
+		}
 		delivered = emit(d, alert.NewThreatEvent(*path, findings), stderr)
 	}
 	return verdict(len(findings) > 0, delivered)
@@ -162,6 +179,11 @@ func handleDrift(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	path := fs.String("path", ".", "Directory to inspect")
 	expected := fs.String("expected", "", "Expected tree digest (sha256:<64 hex>), required")
+	pkgDigest := fs.String("package-digest", "", "package digest sha256:<64 hex> (the event subject); required with an alert flag")
+	project := fs.String("project", "", "ADP project key for the event")
+	environment := fs.String("environment", "", "environment for the event")
+	tenant := fs.String("tenant", "", "tenant for the event")
+	signKey := fs.String("sign-key-file", "", "hex Ed25519 event key (0600): alerts carry the DSSE envelope instead of the bare body")
 	af := addAlertFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return exitError
@@ -175,6 +197,21 @@ func handleDrift(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "alert configuration: %v\n", err)
 		return exitError
 	}
+	if len(d.Sinks) > 0 && drift.ValidateDigest(*pkgDigest) != nil {
+		fmt.Fprintln(stderr, "--package-digest sha256:<64 hex> is required with an alert flag: it is the subject of a drift_detected event")
+		return exitError
+	}
+	var signer *event.Signer
+	if *signKey != "" {
+		k, err := event.LoadKeyFile(*signKey)
+		if err == nil {
+			signer, err = event.NewSigner(k)
+		}
+		if err != nil {
+			fmt.Fprintf(stderr, "event key: %v\n", err)
+			return exitError
+		}
+	}
 	report, err := drift.CheckDrift(*path, *expected)
 	if err != nil {
 		fmt.Fprintf(stderr, "drift check error: %v\n", err)
@@ -184,7 +221,37 @@ func handleDrift(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintln(stdout, string(out))
 	delivered := true
 	if report.HasDrift {
-		delivered = emit(d, alert.NewDriftEvent(*path, report.ExpectedDigest, report.ActualDigest), stderr)
+		delivered = emitDrift(d, signer, event.Context{Project: *project, Environment: *environment, Tenant: *tenant, PackageDigest: *pkgDigest},
+			report.ExpectedDigest, report.ActualDigest, stderr)
 	}
 	return verdict(report.HasDrift, delivered)
+}
+
+// emitDrift sends a skillchain.security-event/v1 drift_detected body (or its DSSE envelope) to the one-shot alert sinks.
+func emitDrift(d *alert.Dispatcher, signer *event.Signer, c event.Context, expected, observed string, stderr io.Writer) bool {
+	if len(d.Sinks) == 0 {
+		return true
+	}
+	now := time.Now()
+	ev, err := event.NewDrift(c, expected, observed, now)
+	if err != nil {
+		fmt.Fprintf(stderr, "alert delivery failed: %v\n", err)
+		return false
+	}
+	body, _ := ev.Marshal()
+	if signer != nil {
+		env, _, err := signer.Sign(ev, now)
+		if err != nil {
+			fmt.Fprintf(stderr, "alert delivery failed: %v\n", err)
+			return false
+		}
+		body, _ = json.Marshal(env)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := d.DispatchRaw(ctx, body); err != nil {
+		fmt.Fprintf(stderr, "alert delivery failed: %v\n", err)
+		return false
+	}
+	return true
 }

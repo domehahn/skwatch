@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://skillspec.dev/schemas/security-event-v1.schema.json",
+  "title": "SkillChainSecurityEventV1",
+  "description": "Security event of the skill supply chain, shaped exactly for ADP's Security Center ingest (POST /v1/security/events/{source}, adp/security_center.py normalize): id, kind, severity, occurred, optional project and subject. The other members are digests and ids for the source's own audit and for SIEM correlation; ADP keeps only the SHA-256 of the whole body for them. No free text, file contents, addresses or secrets. The JSON body is at most 16384 bytes. Signed form (when the consumer verifies signatures): DSSE with payloadType application/vnd.skillchain.security-event.v1+json, signed by a key of purpose event-signer; the payload bytes are the body.",
+  "type": "object",
+  "required": ["schema", "id", "source", "kind", "severity", "occurred"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": { "const": "skillchain.security-event/v1" },
+    "id": {
+      "type": "string",
+      "description": "The source's event id; ADP de-duplicates on (source, id). Unique per source.",
+      "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+    },
+    "source": {
+      "type": "string",
+      "enum": ["skgate", "skil", "skeval", "skwatch", "skvault"],
+      "description": "The producing component. MUST equal the {source} path segment the event is posted to (ADP authenticates the source by its ingest key and takes the source from the path)."
+    },
+    "kind": {
+      "type": "string",
+      "enum": ["admission_denied", "skill_revoked", "lint_blocked", "evaluation_failed", "drift_detected", "unauthorized_access", "credential_revoked"],
+      "description": "ADP declares which kinds each source may report; see the per-source constraint in allOf."
+    },
+    "severity": { "type": "string", "enum": ["INFO", "WARNING", "ERROR", "CRITICAL"] },
+    "occurred": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "(Z|[+-]\\d{2}:\\d{2})$",
+      "description": "RFC 3339 with a zone offset; ADP refuses a naive time or one more than 5 minutes in the future."
+    },
+    "project": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,40}[a-z0-9]$",
+      "description": "ADP project key, when the event concerns one project (needed for the incident and stop_project reactions)."
+    },
+    "subject": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._:/-]{1,128}$",
+      "description": "A bounded id of what the event is about: for skill events the package digest (sha256:<hex>); never an address or free text."
+    },
+    "environment": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$" },
+    "tenant": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$" },
+    "skill": {
+      "type": "string",
+      "pattern": "^([a-z0-9]+(?:[._-][a-z0-9]+)*/)?[a-z0-9]+(?:-[a-z0-9]+)*(@[0-9A-Za-z.+-]{1,64})?$",
+      "description": "namespace/name@version of the skill, when known."
+    },
+    "package_digest": { "$ref": "#/$defs/digest" },
+    "tree_digest": { "$ref": "#/$defs/digest", "description": "The tree digest observed (recomputed) by the source." },
+    "expected_tree_digest": { "$ref": "#/$defs/digest", "description": "The admitted tree digest the observation was compared with (drift_detected)." },
+    "decision_id": { "type": "string", "pattern": "^[A-Za-z0-9._:-]{1,128}$" },
+    "rule_id": { "type": "string", "pattern": "^[A-Za-z0-9._:/-]{1,128}$", "description": "Id of the rule, policy check or detector that fired." },
+    "trace_parent": { "type": "string", "pattern": "^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$" }
+  },
+  "allOf": [
+    { "if": { "properties": { "source": { "const": "skgate" } } }, "then": { "properties": { "kind": { "enum": ["admission_denied", "skill_revoked"] } } } },
+    { "if": { "properties": { "source": { "const": "skil" } } }, "then": { "properties": { "kind": { "enum": ["lint_blocked"] } } } },
+    { "if": { "properties": { "source": { "const": "skeval" } } }, "then": { "properties": { "kind": { "enum": ["evaluation_failed"] } } } },
+    { "if": { "properties": { "source": { "const": "skwatch" } } }, "then": { "properties": { "kind": { "enum": ["drift_detected", "skill_revoked"] } } } },
+    { "if": { "properties": { "source": { "const": "skvault" } } }, "then": { "properties": { "kind": { "enum": ["unauthorized_access", "credential_revoked"] } } } },
+    {
+      "description": "A drift event names what was expected and what was found.",
+      "if": { "properties": { "kind": { "const": "drift_detected" } } },
+      "then": { "required": ["subject", "tree_digest", "expected_tree_digest"] }
+    }
+  ],
+  "$defs": {
+    "digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+  }
+}

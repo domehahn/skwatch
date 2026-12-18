@@ -81,6 +81,7 @@ type failSink struct{}
 
 func (failSink) Name() string                             { return "fail" }
 func (failSink) Emit(context.Context, *alert.Event) error { return errors.New("boom") }
+func (failSink) Send(context.Context, []byte) error       { return errors.New("boom") }
 
 func TestOneFailingSinkDoesNotSuppressOthers(t *testing.T) {
 	var out bytes.Buffer
@@ -196,5 +197,17 @@ func TestConcurrentDispatchIsRaceFree(t *testing.T) {
 	b, _ := os.ReadFile(file)
 	if strings.Count(string(b), "\n") != 20 {
 		t.Fatalf("lost events: %d", strings.Count(string(b), "\n"))
+	}
+}
+
+func TestDispatchRawReportsEveryFailingSink(t *testing.T) {
+	var out bytes.Buffer
+	d := &alert.Dispatcher{Sinks: []alert.Sink{failSink{}, &alert.StdoutSink{W: &out}}}
+	err := d.DispatchRaw(context.Background(), []byte(`{"kind":"drift_detected"}`))
+	if err == nil || !strings.Contains(err.Error(), "sink fail") {
+		t.Fatalf("failure must surface: %v", err)
+	}
+	if out.String() != "{\"kind\":\"drift_detected\"}\n" {
+		t.Fatalf("healthy sink skipped: %q", out.String())
 	}
 }
