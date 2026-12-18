@@ -12,7 +12,7 @@
 - Signed security events (`pkg/event`): DSSE `application/vnd.skillchain.security-event.v1+json`, payload `skillchain.security-event/v1`
   (skillspec schema, ADP Security Center ingest format), strict verifier, key from a 0600 file or OpenBao Transit (same contract as skgate's
   `TransitKeySigner`). `skwatch verify-event`.
-- Durable spool and delivery (`pkg/sink`): ADP ingest (`POST /v1/security/events/skwatch`, payload bytes, source ingest key) and a SIEM webhook
+- Durable spool and delivery (`pkg/sink`): ADP ingest (`POST /v1/security/events/skwatch`, the DSSE envelope ADP's `verify_signed` checks, source ingest key; `--adp-bare-payload` non-production only) and a SIEM webhook
   (DSSE envelope); transient failures retried, permanent refusals parked.
 - Enforcement (`pkg/enforce`, `--enforce quarantine`, off by default): one tenant-aware `POST /api/v1/quarantines` per drifted admitted
   package with a security-reviewer token; rate limit; suspended on 401/403.

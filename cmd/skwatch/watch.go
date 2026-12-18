@@ -90,6 +90,7 @@ func handleWatch(args []string, stdout, stderr io.Writer) int {
 	adpURL := fs.String("adp-url", "", "ADP base URL; events are posted to /v1/security/events/skwatch")
 	adpTokenEnv := fs.String("adp-token-env", "SKWATCH_ADP_INGEST_KEY", "environment variable with the ADP skwatch ingest key")
 	adpTokenFile := fs.String("adp-token-file", "", "file with the ADP skwatch ingest key")
+	adpBare := fs.Bool("adp-bare-payload", false, "post the unsigned payload to ADP instead of the DSSE envelope (non-production; only for an ADP without skwatch signer keys)")
 	siemURL := fs.String("siem-webhook", "", "POST the DSSE envelopes to this SIEM collector")
 	siemTokenEnv := fs.String("siem-token-env", "", "environment variable with the SIEM bearer token")
 
@@ -108,6 +109,12 @@ func handleWatch(args []string, stdout, stderr io.Writer) int {
 	}
 	if *projectDir == "" || *spoolDir == "" || *statePath == "" {
 		return fail("--project-dir, --spool and --state are required")
+	}
+	if *adpBare && *production {
+		return fail("--production refuses --adp-bare-payload: ADP requires signed skwatch events in production")
+	}
+	if *adpBare && *adpURL == "" {
+		return fail("--adp-bare-payload needs --adp-url")
 	}
 
 	// event signing key
@@ -191,7 +198,7 @@ func handleWatch(args []string, stdout, stderr io.Writer) int {
 		if err != nil {
 			return fail("adp ingest key: %v", err)
 		}
-		a := &sink.ADP{BaseURL: *adpURL, Token: tok}
+		a := &sink.ADP{BaseURL: *adpURL, Token: tok, BarePayload: *adpBare}
 		if _, err := a.Endpoint(); err != nil {
 			return fail("%v", err)
 		}

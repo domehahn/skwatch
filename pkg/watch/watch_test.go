@@ -285,11 +285,11 @@ func TestOneByteTamperGivesSignedDriftEventAndOneQuarantineRequest(t *testing.T)
 		t.Fatal("the event verified under another key (the skgate decision key)")
 	}
 
-	// ADP got exactly the payload bytes, with the source ingest key
-	if len(f.adp.bodies) != 1 || !bytes.Equal(f.adp.bodies[0], payload) || f.adp.auth[0] != "Bearer adp-ingest-key" {
+	// ADP got exactly the spooled DSSE envelope (whose payload ADP hashes as body_sha256), with the source ingest key
+	if len(f.adp.bodies) != 1 || !bytes.Equal(f.adp.bodies[0], bytes.TrimSpace(raw)) || f.adp.auth[0] != "Bearer adp-ingest-key" {
 		t.Fatalf("adp: %q %v", f.adp.bodies, f.adp.auth)
 	}
-	if bytes.Contains(f.adp.bodies[0], []byte("echo")) {
+	if bytes.Contains(payload, []byte("echo")) {
 		t.Fatal("the event carries file content")
 	}
 
@@ -375,7 +375,7 @@ func TestRevokedAndQuarantinedSkillsAreReported(t *testing.T) {
 	if it.Verdict != watch.VerdictQuarantined || it.Revocation != "quarantined" || len(it.Events) != 1 {
 		t.Fatalf("%+v\n%s", it, f.log.String())
 	}
-	ev, err := event.DecodeStrict(f.adp.bodies[0])
+	ev, _, err := event.Verify(f.adp.bodies[0], event.Trust(f.eventPub), f.now)
 	if err != nil || ev.Kind != "skill_revoked" || ev.RuleID != "skwatch/quarantined" || ev.Subject != "sha256:"+f.pkg {
 		t.Fatalf("%+v %v", ev, err)
 	}

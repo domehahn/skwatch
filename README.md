@@ -21,11 +21,11 @@ quarantine an admitted skill whose installed tree drifted. It also has one-shot 
 | `watch`: long-running watcher over the skpm lockfile (v2 `tree_digest`) and skpm's out-of-tree install markers (`.skpm/installed/<name>.json`); unknown (extra) skills; edge-triggered events (no spam from a flapping file); bounded interval (10 s to 1 h, jittered) | implemented |
 | Revocations and quarantines from skgate's **signed** revocation feed (`github.com/domehahn/skgate/pkg/revfeed`): decision-key signature, gate id, nonce, freshness, rollback/gap/fork refused; tenant and environment rules as in skgate; **fail closed** when the verified state is older than `--feed-max-age` | implemented |
 | Signed security events: DSSE `application/vnd.skillchain.security-event.v1+json`, payload `skillchain.security-event/v1` (skillspec schema, the body ADP's Security Center accepts); key from a 0600 file (non-production) or OpenBao Transit (production) | implemented |
-| Delivery: durable file spool first, then ADP ingest (`POST /v1/security/events/skwatch`, the payload bytes) and/or a SIEM webhook (the DSSE envelope); retries transient failures, parks permanent refusals | implemented |
+| Delivery: durable file spool first, then ADP ingest (`POST /v1/security/events/skwatch`, the DSSE envelope, verified by ADP) and/or a SIEM webhook (the DSSE envelope); retries transient failures, parks permanent refusals | implemented |
 | Enforcement: `--enforce quarantine` asks skgate (`POST /api/v1/quarantines`, security-reviewer token, tenant-aware) to quarantine the **package** of an admitted skill whose tree drifted; once per package, rate-limited, suspended on 401/403 | implemented, off by default |
 | `scan`: three regex rules (`SKW-001..003`), heuristic only, see limits | implemented |
 | skgate `/decisions` and skrun receipts as inventory sources, OSV re-scans | **not implemented** |
-| ADP verifying the event signatures; ADP kinds for threats, unknown skills, invalid trees | **not in ADP** (see "ADP") |
+| ADP kinds for threats, unknown skills, invalid trees | **not in ADP** (see "ADP") |
 
 Limits of the scanner: regular expressions find only literal, single-line patterns. Split, encoded or obfuscated instructions are not detected,
 so a clean `scan` is **not** evidence that a skill is safe. skwatch must never be the only gate (ADP-E07-R030).
@@ -84,12 +84,26 @@ quarantine is reversible (`DELETE /api/v1/quarantines?id=`, role security-review
 
 ### ADP
 
-The ADP sink posts the event body to `POST {adp}/v1/security/events/skwatch` with the skwatch source ingest key. ADP's ingest
-(`adp/security_center.py` `normalize`) reads `id`, `kind`, `severity`, `occurred`, `project` and `subject` and keeps the SHA-256 of the whole
-body. The body is the DSSE payload byte for byte, so that hash equals `sha256(payload)` of the signed envelope in the spool. ADP declares the
-kinds `drift_detected` and `skill_revoked` for skwatch, and skwatch sends only those. Not sent, because ADP has no kind for them (reported in
-the status file and the log instead): threat findings, a resolved drift, unknown skills, invalid or unreadable trees, an unavailable
-inventory or a stale revocation feed. ADP does not verify event signatures yet; the SIEM webhook gets the envelope.
+The ADP sink posts the DSSE envelope (`{"payloadType","payload","signatures"}`, exactly as in the spool) to
+`POST {adp}/v1/security/events/skwatch` with `Content-Type: application/json` and the skwatch source ingest key as `Authorization: Bearer`.
+ADP's ingest (`adp/security_center.py` `ingest`, `verify_signed`) compares the payload type exactly, requires canonical base64, verifies the
+Ed25519 signature over PAE with the event-signer key configured for the source `skwatch` (selected by `keyid` from
+`SECURITY_EVENT_SIGNER_KEYS_FILE`; a key of another source is refused), decodes the payload strictly against the schema and normalizes the
+payload bytes, so ADP's `body_sha256` is `sha256(payload)` of the envelope in the spool. In a production release ADP refuses unsigned skwatch
+events: 503 when no skwatch signer key is configured, 422 when one is. Register the event public key at ADP as
+`{"skwatch": [{"key_id": "sha256:<hex of the raw key>", "public_key_hex": "<64 hex>"}]}`.
+
+`--adp-bare-payload` (non-production only; refused with `--production`) posts the unsigned payload bytes instead, for an ADP outside
+production that has no skwatch signer key configured; any other ADP refuses it. `body_sha256` is the same `sha256(payload)` either way.
+
+ADP declares the kinds `drift_detected` and `skill_revoked` for skwatch, and skwatch sends only those. Not sent, because ADP has no kind for
+them (reported in the status file and the log instead): threat findings, a resolved drift, unknown skills, invalid or unreadable trees, an
+unavailable inventory or a stale revocation feed.
+
+The test `pkg/sink` `TestADPSinkBodyPassesADPsOwnVerification` runs ADP's own `security_center` on the posted bodies when an ADP checkout
+(`SKWATCH_ADP_SRC`, default `../agentic-delivery-platform`) and a Python with ADP's requirements (`SKWATCH_ADP_PYTHON`, else
+`<adp>/.venv/bin/python`, else `python3`) are available, and is skipped with the reason otherwise. A Go port of ADP's checks and the golden
+vector `pkg/sink/testdata/adp-envelope.golden.json` always run.
 
 ### Verifying an event
 

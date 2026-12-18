@@ -9,9 +9,13 @@
 //
 // Sinks:
 //
-//   - ADP: POST {base}/v1/security/events/skwatch with the event body, exactly the DSSE payload bytes, and the source's ingest key as a bearer
-//     token. ADP's ingest takes the plain body (adp/security_center.py normalize) and does not verify signatures yet; because the body is the
-//     payload byte for byte, ADP's body_sha256 equals sha256(payload) of the signed envelope in the spool.
+//   - ADP: POST {base}/v1/security/events/skwatch with the DSSE envelope as the body ({"payloadType","payload","signatures"}, nothing
+//     else) and the source's ingest key as a bearer token. ADP's ingest (adp/security_center.py ingest, verify_signed) checks the exact
+//     payloadType, canonical base64 and an Ed25519 signature over PAE by an event-signer key configured for the source skwatch, selected by
+//     keyid (SECURITY_EVENT_SIGNER_KEYS_FILE), then normalizes the payload bytes, so ADP's body_sha256 is sha256(payload) of the envelope in
+//     the spool. In a production release ADP refuses unsigned skwatch events (503 without signer keys, 422 with them).
+//     ADP.BarePayload (non-production only, --adp-bare-payload) posts the payload bytes instead: ADP accepts that only outside production
+//     and only while no skwatch signer key is configured; body_sha256 is the same sha256(payload).
 //   - Webhook (SIEM): POST the DSSE envelope as JSON with an optional bearer token.
 //
 // Both sinks never follow redirects, send a token only over https or to a loopback host, bound the answer they read and never echo it.
@@ -276,11 +280,14 @@ func post(ctx context.Context, c *http.Client, target, token string, body []byte
 	}
 }
 
-// ADP posts the event body to ADP's Security Center ingest.
+// ADP posts the signed event to ADP's Security Center ingest.
 type ADP struct {
 	BaseURL string // e.g. https://adp.example (the path /v1/security/events/skwatch is appended)
 	Token   string // the skwatch source ingest key (ADP keeps only its SHA-256 in SECURITY_SOURCE_KEYS_FILE)
 	Client  *http.Client
+	// BarePayload posts the unsigned payload bytes instead of the DSSE envelope. Non-production only: ADP accepts a bare skwatch body only
+	// outside a production release and only while no skwatch event-signer key is configured. The CLI refuses it with --production.
+	BarePayload bool
 }
 
 func (a *ADP) Name() string { return "adp" }
@@ -297,15 +304,40 @@ func (a *ADP) Endpoint() (string, error) {
 	return u.String() + "/v1/security/events/" + event.Source, nil
 }
 
+// MaxEnvelope is ADP's limit for a posted body that carries an envelope (security_center.ingest: 2 * MAX_BODY).
+const MaxEnvelope = 2 * event.MaxBody
+
+// Body is the HTTP body Deliver posts: the DSSE envelope (or, with BarePayload, the payload bytes). The envelope must carry exactly payload.
+func (a *ADP) Body(env *event.Envelope, payload []byte) ([]byte, error) {
+	if env == nil || env.PayloadType != event.PayloadType || len(payload) > event.MaxBody {
+		return nil, fmt.Errorf("%w: not a security event", ErrPermanent)
+	}
+	if env.Payload != base64.StdEncoding.EncodeToString(payload) || len(env.Signatures) == 0 {
+		return nil, fmt.Errorf("%w: the envelope does not carry this payload or is unsigned", ErrPermanent)
+	}
+	if a.BarePayload {
+		return payload, nil
+	}
+	b, err := json.Marshal(env)
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > MaxEnvelope {
+		return nil, fmt.Errorf("%w: envelope larger than ADP accepts", ErrPermanent)
+	}
+	return b, nil
+}
+
 func (a *ADP) Deliver(ctx context.Context, env *event.Envelope, payload []byte) error {
 	target, err := a.Endpoint()
 	if err != nil {
 		return err
 	}
-	if env.PayloadType != event.PayloadType || len(payload) > event.MaxBody {
-		return fmt.Errorf("%w: not a security event", ErrPermanent)
+	body, err := a.Body(env, payload)
+	if err != nil {
+		return err
 	}
-	return post(ctx, a.Client, target, a.Token, payload)
+	return post(ctx, a.Client, target, a.Token, body)
 }
 
 // Webhook posts the DSSE envelope (for a SIEM collector that verifies it).

@@ -53,6 +53,9 @@ M = [
     ("revocation: stale state answers clear", "pkg/revocation/revocation.go", "if !st.Fresh {\n\t\treturn Unknown", "if !st.Fresh && false {\n\t\treturn Unknown", "./pkg/watch"),
     ("enforce: redirects followed", "pkg/enforce/enforce.go", "return http.ErrUseLastResponse", "return nil", "./pkg/enforce"),
     ("sink: event lost on transient failure", "pkg/sink/sink.go", "\t\t\tdefault:\n\t\t\t\tr.Retry++", "\t\t\tdefault:\n\t\t\t\t_ = os.Remove(q)\n\t\t\t\tr.Retry++", "./pkg/watch"),
+    ("sink: ADP gets the bare payload by default", "pkg/sink/sink.go", "\tif a.BarePayload {\n\t\treturn payload, nil", "\tif true {\n\t\treturn payload, nil", "./pkg/sink"),
+    ("sink: ADP envelope not bound to the payload", "pkg/sink/sink.go", "if env.Payload != base64.StdEncoding.EncodeToString(payload) || len(env.Signatures) == 0 {", "if false {", "./pkg/sink"),
+    ("cli: bare ADP payload allowed in production", "cmd/skwatch/watch.go", "if *adpBare && *production {", "if false {", "./cmd/skwatch"),
 ]
 
 

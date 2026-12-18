@@ -14,8 +14,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/domehahn/skwatch/pkg/drift"
+	"github.com/domehahn/skwatch/pkg/event"
 )
 
 type cliProject struct {
@@ -74,8 +76,15 @@ func TestWatchOnceCleanThenDriftWithSignedEventToADP(t *testing.T) {
 	if rc != exitFinding || !strings.Contains(out, `"verdict": "drift"`) {
 		t.Fatalf("drift: rc=%d %s %s", rc, out, e)
 	}
-	if len(bodies) != 1 || !strings.HasPrefix(bodies[0], "/v1/security/events/skwatch Bearer ingest-key {") || !strings.Contains(bodies[0], `"kind":"drift_detected"`) {
+	if len(bodies) != 1 || !strings.HasPrefix(bodies[0], "/v1/security/events/skwatch Bearer ingest-key {") {
 		t.Fatalf("adp got %q", bodies)
+	}
+	// ADP gets the DSSE envelope, which verifies under the event key and carries the drift event
+	posted := strings.SplitN(bodies[0], " ", 4)[3]
+	pubHex, _ := os.ReadFile(p.pubFile)
+	pubRaw, _ := hex.DecodeString(strings.TrimSpace(string(pubHex)))
+	if ev, _, err := event.Verify([]byte(posted), event.Trust(ed25519.PublicKey(pubRaw)), time.Now()); err != nil || ev.Kind != event.KindDriftDetected {
+		t.Fatalf("adp body is not the signed drift event: %v %q", err, posted)
 	}
 	// the spooled envelope verifies with verify-event and the event public key, and not with another key
 	ents, _ := os.ReadDir(filepath.Join(p.spool, "events"))
@@ -114,6 +123,8 @@ func TestWatchConfigurationRefusals(t *testing.T) {
 		"enforce revoke":      append(p.args(), "--enforce", "revoke"),
 		"enforce no token":    append(p.args(), "--enforce", "quarantine", "--skgate-url", "https://skgate.example"),
 		"adp no key":          append(p.args(), "--adp-url", "https://adp.example"),
+		"bare without adp":    append(p.args(), "--adp-bare-payload"),
+		"bare in production":  append(p.args(), "--production", "--adp-bare-payload", "--adp-url", "https://adp.example"),
 		"feed max age":        {"watch", "--once", "--project-dir", p.dir, "--spool", p.spool, "--state", p.state, "--sign-key-file", p.keyFile, "--revocation-feed", "https://g.example", "--feed-gate-id", "g", "--feed-key-file", p.pubFile, "--feed-max-age", "48h"},
 		"feed plain http":     {"watch", "--once", "--project-dir", p.dir, "--spool", p.spool, "--state", p.state, "--sign-key-file", p.keyFile, "--revocation-feed", "http://g.example", "--feed-gate-id", "g", "--feed-key-file", p.pubFile},
 	} {
@@ -122,6 +133,10 @@ func TestWatchConfigurationRefusals(t *testing.T) {
 		if rc, _, _ := do(args...); rc != exitError {
 			t.Errorf("%s: rc=%d", name, rc)
 		}
+	}
+	// the bare ADP payload is refused in production for its own reason, before any key is loaded
+	if rc, _, e := do(append(p.args(), "--production", "--adp-bare-payload", "--adp-url", "https://adp.example")...); rc != exitError || !strings.Contains(e, "--production refuses --adp-bare-payload") {
+		t.Errorf("bare in production: rc=%d %s", rc, e)
 	}
 	_ = os.Chmod(p.keyFile, 0o644)
 	if rc, _, _ := do(p.args()...); rc != exitError {

@@ -64,8 +64,8 @@ func TestSpoolIsPrivateAndDurable(t *testing.T) {
 	}
 }
 
-func TestWebhookPostsTheEnvelopeAndADPTheBody(t *testing.T) {
-	ev, env, payload := signed(t)
+func TestWebhookAndADPPostTheEnvelope(t *testing.T) {
+	ev, env, _ := signed(t)
 	var siem, adp []byte
 	var adpPath string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -87,8 +87,12 @@ func TestWebhookPostsTheEnvelopeAndADPTheBody(t *testing.T) {
 	if err := json.Unmarshal(siem, &back); err != nil || back.PayloadType != event.PayloadType {
 		t.Fatalf("siem got %q", siem)
 	}
-	if string(adp) != string(payload) || adpPath != "/v1/security/events/skwatch" {
+	var got event.Envelope
+	if err := json.Unmarshal(adp, &got); err != nil || got.Payload != env.Payload || adpPath != "/v1/security/events/skwatch" {
 		t.Fatalf("adp got %q at %s", adp, adpPath)
+	}
+	if string(adp) != string(siem) {
+		t.Fatalf("adp and siem got different envelopes")
 	}
 }
 
