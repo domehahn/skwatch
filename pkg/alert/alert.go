@@ -1,7 +1,15 @@
-// Package alert emits skwatch events (drift, threat findings) to sinks: stdout, an append-only JSONL file and an
-// HTTP webhook (SIEM collector). Events carry digests, rule ids and file paths only; never file contents.
+// Package alert emits one-shot CLI notifications to sinks: stdout, an append-only JSONL file and an HTTP webhook.
 //
-// Events are NOT signed yet (see README, requirement M-W3). A sink must treat them as a notification, not as evidence.
+// Two payloads exist:
+//
+//   - DispatchRaw sends an already encoded body: the one-shot `skwatch drift` sends a skillchain.security-event/v1 body (pkg/event), or its
+//     DSSE envelope when a signing key is given.
+//   - Dispatch sends the legacy `skwatch.event/v1` Event. That format is WITHDRAWN (skillspec docs/payload-types.md: its event_id, kind
+//     drift and timestamp are refused by ADP's ingest with 422). It is kept only for `skwatch scan` threat findings, because ADP declares no
+//     threat kind yet and skillspec forbids mapping threats onto drift_detected. It is unsigned, a local notification, never evidence, and
+//     must not be pointed at ADP's Security Center. It is removed once ADP and skillspec add a threat kind.
+//
+// Events carry digests, rule ids and file paths only; never file contents.
 package alert
 
 import (
@@ -30,7 +38,7 @@ const (
 	KindDrift  Kind = "drift"
 )
 
-// Event is the alert payload. Schema "skwatch.event/v1" (unsigned).
+// Event is the legacy alert payload. Schema "skwatch.event/v1" (unsigned, withdrawn; see the package comment).
 type Event struct {
 	Schema         string         `json:"schema"`
 	EventID        string         `json:"event_id"`
@@ -69,10 +77,22 @@ func NewDriftEvent(target, expected, observed string) *Event {
 		ExpectedDigest: expected, ObservedDigest: observed, Summary: "deployed tree digest differs from the expected digest"}
 }
 
-// Sink receives events. Emit must not retain ev.
+// Sink receives events. Emit must not retain ev; Send delivers an already encoded body.
 type Sink interface {
 	Name() string
 	Emit(ctx context.Context, ev *Event) error
+	Send(ctx context.Context, body []byte) error
+}
+
+// DispatchRaw sends body to every sink; one failing sink never suppresses the others. The returned error joins every sink failure.
+func (d *Dispatcher) DispatchRaw(ctx context.Context, body []byte) error {
+	var failures []error
+	for _, s := range d.Sinks {
+		if err := s.Send(ctx, body); err != nil {
+			failures = append(failures, fmt.Errorf("sink %s: %w", s.Name(), err))
+		}
+	}
+	return errors.Join(failures...)
 }
 
 // Dispatcher fans an event out to every sink; one failing sink never suppresses the others.
@@ -116,14 +136,18 @@ type StdoutSink struct {
 }
 
 func (s *StdoutSink) Name() string { return "stdout" }
-func (s *StdoutSink) Emit(_ context.Context, ev *Event) error {
+func (s *StdoutSink) Emit(ctx context.Context, ev *Event) error {
 	line, err := json.Marshal(ev)
 	if err != nil {
 		return err
 	}
+	return s.Send(ctx, line)
+}
+
+func (s *StdoutSink) Send(_ context.Context, line []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, err = s.W.Write(append(line, '\n'))
+	_, err := s.W.Write(append(append([]byte{}, line...), '\n'))
 	return err
 }
 
@@ -134,18 +158,22 @@ type FileSink struct {
 }
 
 func (s *FileSink) Name() string { return "file" }
-func (s *FileSink) Emit(_ context.Context, ev *Event) error {
+func (s *FileSink) Emit(ctx context.Context, ev *Event) error {
 	line, err := json.Marshal(ev)
 	if err != nil {
 		return err
 	}
+	return s.Send(ctx, line)
+}
+
+func (s *FileSink) Send(_ context.Context, line []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	f, err := os.OpenFile(s.Path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
-	if _, err := f.Write(append(line, '\n')); err != nil {
+	if _, err := f.Write(append(append([]byte{}, line...), '\n')); err != nil {
 		_ = f.Close()
 		return err
 	}
@@ -196,11 +224,15 @@ func isLoopback(host string) bool {
 }
 
 func (s *WebhookSink) Emit(ctx context.Context, ev *Event) error {
-	if err := s.Validate(); err != nil {
-		return err
-	}
 	payload, err := json.Marshal(ev)
 	if err != nil {
+		return err
+	}
+	return s.Send(ctx, payload)
+}
+
+func (s *WebhookSink) Send(ctx context.Context, payload []byte) error {
+	if err := s.Validate(); err != nil {
 		return err
 	}
 	c := s.Client

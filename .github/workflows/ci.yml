@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [ main ]
 
+env:
+  # github.com/domehahn/skgate is pinned to a branch pseudo-version (pkg/revfeed); fetch it directly, not through the public proxy/sumdb
+  GOPRIVATE: github.com/domehahn/skgate
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -13,7 +17,9 @@ jobs:
     - uses: actions/checkout@v4
     - uses: actions/setup-go@v5
       with:
-        go-version: '1.23'
+        go-version-file: go.mod
+    - name: Vet
+      run: go vet ./...
     - name: Run Tests
       run: go test -race -count=1 ./...
     - name: Build
