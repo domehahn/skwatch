@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -15,8 +16,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/domehahn/skwatch/pkg/advisory"
 	"github.com/domehahn/skwatch/pkg/enforce"
 	"github.com/domehahn/skwatch/pkg/event"
+	"github.com/domehahn/skwatch/pkg/reassess"
 	"github.com/domehahn/skwatch/pkg/revocation"
 	"github.com/domehahn/skwatch/pkg/sink"
 	"github.com/domehahn/skwatch/pkg/watch"
@@ -98,6 +101,13 @@ func handleWatch(args []string, stdout, stderr io.Writer) int {
 	skgateURL := fs.String("skgate-url", "", "skgate base URL for quarantine requests")
 	skgateTokenEnv := fs.String("skgate-token-env", "SKWATCH_SKGATE_TOKEN", "environment variable with a skgate token of role security-reviewer (never admin)")
 	maxQ := fs.Int("max-quarantines-per-hour", 5, "global quarantine rate limit")
+	decisionStatus := fs.Bool("decision-status", false, "re-check the signed skgate decision status of every admitted skill each cycle (policy change, revocation, quarantine; required with --production)")
+	statusTokenEnv := fs.String("status-token-env", "SKWATCH_SKGATE_TOKEN", "environment variable with the skgate token for the status re-check (role security-reviewer, never admin)")
+	advisories := fs.String("advisories", "", "directory of OSV advisory records re-scanned against each admitted skill's signed SBOM every cycle")
+	evidenceDir := fs.String("evidence-dir", "", "directory with the admission evidence of each package (<64 hex of the package digest>.json, skil DSSE envelope)")
+	var evidenceKeys multiFlag
+	fs.Var(&evidenceKeys, "evidence-key", "evidence-provider public key (PEM or hex Ed25519) the stored evidence must verify against (repeatable)")
+	quarantineOnAdvisory := fs.Bool("quarantine-on-advisory", false, "with --enforce quarantine: also quarantine an admitted skill that a CRITICAL/HIGH (or unrated) advisory affects")
 	var enforceEnvs multiFlag
 	fs.Var(&enforceEnvs, "enforce-env", "environment in which enforcement is allowed (repeatable; default all)")
 	if err := fs.Parse(args); err != nil {
@@ -112,6 +122,9 @@ func handleWatch(args []string, stdout, stderr io.Writer) int {
 	}
 	if *adpBare && *production {
 		return fail("--production refuses --adp-bare-payload: ADP requires signed skwatch events in production")
+	}
+	if *production && !*decisionStatus {
+		return fail("--production requires --decision-status: a policy change, revocation or quarantine must be re-checked against skgate's signed status")
 	}
 	if *adpBare && *adpURL == "" {
 		return fail("--adp-bare-payload needs --adp-url")
@@ -233,9 +246,39 @@ func handleWatch(args []string, stdout, stderr io.Writer) int {
 		return fail("--enforce must be off or quarantine (skwatch never revokes)")
 	}
 
+	// continuous trust: signed decision status re-check
+	var status *reassess.Checker
+	if *decisionStatus {
+		if *feedKey == "" {
+			return fail("--decision-status needs --feed-key-file (the gate's decision key signs the status answers)")
+		}
+		pub, err := event.LoadPublicKeyFile(*feedKey)
+		if err != nil {
+			return fail("decision key: %v", err)
+		}
+		base := *skgateURL
+		if base == "" {
+			base = *feedURL
+		}
+		tok, _ := secret(*statusTokenEnv, "")
+		status = &reassess.Checker{BaseURL: base, Token: tok, PublicKey: pub}
+		if err := status.Validate(); err != nil {
+			return fail("%v", err)
+		}
+	}
+	var evKeys []ed25519.PublicKey
+	for _, k := range evidenceKeys {
+		pub, err := advisory.LoadPublicKey(k)
+		if err != nil {
+			return fail("evidence key: %v", err)
+		}
+		evKeys = append(evKeys, pub)
+	}
+
 	w, err := watch.New(watch.Config{ProjectDir: *projectDir, LockPath: *lock, Project: *project, Environment: *environment, Tenant: *tenant,
 		Signer: signer, Spool: &sink.Spool{Dir: *spoolDir, Sinks: sinks}, Revocations: tracker, AllowNoFeed: *noFeed,
 		Quarantiner: q, EnforceEnvironments: enforceEnvs, MaxQuarantinesPerHour: *maxQ,
+		Status: status, AdvisoryDir: *advisories, EvidenceDir: *evidenceDir, EvidenceKeys: evKeys, QuarantineOnAdvisory: *quarantineOnAdvisory,
 		StatePath: *statePath, StatusPath: *statusPath, Renotify: *renotify, Log: stderr})
 	if err != nil {
 		return fail("%v", err)
@@ -267,7 +310,7 @@ func handleWatch(args []string, stdout, stderr io.Writer) int {
 func onceVerdict(rep *watch.Report) int {
 	delivered := rep.Delivery.Failed == 0 && rep.Delivery.Pending == 0
 	findings := rep.Findings() || rep.EnforcementSuspended != ""
-	if !findings && rep.RevocationUnknown() {
+	if !findings && rep.Unknown() {
 		return exitUnknown
 	}
 	return verdict(findings, delivered)

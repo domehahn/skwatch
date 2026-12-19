@@ -3,14 +3,22 @@
 // revocation feed, signs a security event for each new problem, spools it durably, asks skgate to quarantine an admitted skill that drifted,
 // and delivers the spooled events to ADP and/or a SIEM.
 //
+// Continuous trust (E07): with a decision-status checker each cycle also asks skgate for the SIGNED status of every admitted skill's decision
+// (pkg/reassess) — a policy change (policy-superseded), a revocation or quarantine the feed has not delivered yet, or a decision the gate no
+// longer knows turns the skill into a finding; and with an advisory directory each cycle re-scans the dependencies of the skill's signed SBOM
+// (from its stored, DSSE-verified admission evidence) against OSV advisories (pkg/advisory), so an advisory published after admission is found.
+//
 // Verdicts per item: clean, drift, invalid_tree (the tree is refused by the tree digest spec: symlink, collision, ...), unreadable (missing
-// or I/O error), unverifiable (an inventory problem: no tree digest, marker mismatch), revoked, quarantined, and revocation_unknown (stale
-// feed). Only clean is clean; every other verdict is a finding. Events go out only for the kinds ADP declares for skwatch (drift_detected,
+// or I/O error), unverifiable (an inventory problem: no tree digest, marker mismatch), revoked, quarantined, reassessment_required (the signed
+// decision status is policy-superseded, not-allow or unknown), vulnerable (an advisory affects a dependency of the signed SBOM), and the
+// fail-closed "unknown" verdicts revocation_unknown (stale feed), reassessment_unknown (no trusted status answer) and vulnerability_unknown
+// (no verifiable SBOM or advisory set). Only clean is clean; every other verdict is a finding or an unknown. Events go out only for the kinds ADP declares for skwatch (drift_detected,
 // skill_revoked); the other findings are reported in the cycle report / status file and the log, never mapped onto those kinds.
 package watch
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,10 +31,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/domehahn/skwatch/pkg/advisory"
 	"github.com/domehahn/skwatch/pkg/drift"
 	"github.com/domehahn/skwatch/pkg/enforce"
 	"github.com/domehahn/skwatch/pkg/event"
 	"github.com/domehahn/skwatch/pkg/inventory"
+	"github.com/domehahn/skwatch/pkg/reassess"
 	"github.com/domehahn/skwatch/pkg/revocation"
 	"github.com/domehahn/skwatch/pkg/sink"
 	"github.com/domehahn/skwatch/pkg/state"
@@ -48,7 +58,25 @@ const (
 	VerdictRevoked           = "revoked"
 	VerdictQuarantined       = "quarantined"
 	VerdictRevocationUnknown = "revocation_unknown"
+
+	VerdictReassessmentRequired = "reassessment_required"
+	VerdictReassessmentUnknown  = "reassessment_unknown"
+	VerdictVulnerable           = "vulnerable"
+	VerdictVulnerabilityUnknown = "vulnerability_unknown"
 )
+
+// unknownVerdicts are the fail-closed verdicts: not clean, but not a confirmed finding either.
+var unknownVerdicts = map[string]bool{VerdictRevocationUnknown: true, VerdictReassessmentUnknown: true, VerdictVulnerabilityUnknown: true}
+
+// worsen sets verdict v unless the result already carries a confirmed finding (a finding beats an unknown, an unknown beats clean).
+func worsen(res *ItemResult, v string) {
+	switch {
+	case res.Verdict == VerdictClean:
+		res.Verdict = v
+	case unknownVerdicts[res.Verdict] && !unknownVerdicts[v]:
+		res.Verdict = v
+	}
+}
 
 // Config of a watcher.
 type Config struct {
@@ -71,6 +99,17 @@ type Config struct {
 	// MaxQuarantinesPerHour is the global rate limit (default 5).
 	MaxQuarantinesPerHour int
 
+	// Status re-checks the signed skgate decision status of every admitted skill each cycle (nil: off; required in production by the CLI).
+	Status *reassess.Checker
+	// AdvisoryDir is a directory of OSV records re-scanned each cycle ("" : off). EvidenceDir holds the admission evidence of each package
+	// (<64 hex of the package digest>.json, the skil DSSE envelope); EvidenceKeys are the evidence-provider keys it must verify against.
+	AdvisoryDir  string
+	EvidenceDir  string
+	EvidenceKeys []ed25519.PublicKey
+	// QuarantineOnAdvisory asks skgate (with a Quarantiner) to quarantine an admitted skill that an advisory of severity CRITICAL, HIGH or
+	// without a severity affects.
+	QuarantineOnAdvisory bool
+
 	StatePath  string
 	StatusPath string        // optional JSON status written after every cycle
 	Renotify   time.Duration // default 6h
@@ -92,6 +131,12 @@ type ItemResult struct {
 	Problems   []string `json:"problems,omitempty"`
 	Events     []string `json:"events,omitempty"`
 	Quarantine string   `json:"quarantine,omitempty"`
+	// Decision is the verified signed status of the admission decision ("" when not checked), DecisionError why there is none.
+	Decision      string         `json:"decision_status,omitempty"`
+	DecisionError string         `json:"decision_status_error,omitempty"`
+	BOMDigest     string         `json:"bom_digest,omitempty"`
+	Advisories    []advisory.Hit `json:"advisories,omitempty"`
+	AdvisoryError string         `json:"advisory_error,omitempty"`
 }
 
 // Report of one cycle.
@@ -100,10 +145,12 @@ type Report struct {
 	Healthy    bool               `json:"healthy"`
 	Error      string             `json:"error,omitempty"`
 	Revocation *revocation.Status `json:"revocation,omitempty"`
-	Items      []ItemResult       `json:"items"`
-	Extras     []string           `json:"extras,omitempty"`
-	Emitted    int                `json:"events_emitted"`
-	Delivery   struct {
+	// AdvisorySet is the digest of the advisory set this cycle scanned against.
+	AdvisorySet string       `json:"advisory_set,omitempty"`
+	Items       []ItemResult `json:"items"`
+	Extras      []string     `json:"extras,omitempty"`
+	Emitted     int          `json:"events_emitted"`
+	Delivery    struct {
 		Delivered int      `json:"delivered"`
 		Failed    int      `json:"failed"`
 		Pending   int      `json:"pending"`
@@ -118,7 +165,7 @@ func (r *Report) Findings() bool {
 		return true
 	}
 	for _, it := range r.Items {
-		if it.Verdict != VerdictClean && it.Verdict != VerdictRevocationUnknown {
+		if it.Verdict != VerdictClean && !unknownVerdicts[it.Verdict] {
 			return true
 		}
 	}
@@ -132,6 +179,19 @@ func (r *Report) RevocationUnknown() bool {
 	}
 	for _, it := range r.Items {
 		if it.Revocation == revocation.Unknown.String() {
+			return true
+		}
+	}
+	return false
+}
+
+// Unknown reports whether any item could not be fully checked (revocation, decision status or vulnerability state unknown).
+func (r *Report) Unknown() bool {
+	if r.RevocationUnknown() {
+		return true
+	}
+	for _, it := range r.Items {
+		if unknownVerdicts[it.Verdict] {
 			return true
 		}
 	}
@@ -162,6 +222,17 @@ func New(cfg Config) (*Watcher, error) {
 		if err := cfg.Quarantiner.Validate(); err != nil {
 			return nil, err
 		}
+	}
+	if cfg.Status != nil {
+		if err := cfg.Status.Validate(); err != nil {
+			return nil, err
+		}
+	}
+	if cfg.AdvisoryDir != "" && (cfg.EvidenceDir == "" || len(cfg.EvidenceKeys) == 0) {
+		return nil, errors.New("watch: an advisory re-scan needs the admission evidence directory and the evidence-provider keys (the SBOM is trusted only when its evidence verifies)")
+	}
+	if cfg.QuarantineOnAdvisory && (cfg.AdvisoryDir == "" || cfg.Quarantiner == nil) {
+		return nil, errors.New("watch: quarantine on advisory needs an advisory directory and enforcement (--enforce quarantine)")
 	}
 	if cfg.Renotify <= 0 {
 		cfg.Renotify = 6 * time.Hour
@@ -237,6 +308,17 @@ func (w *Watcher) Cycle(ctx context.Context) (*Report, error) {
 		}
 	}
 
+	// advisories: one consistent advisory set per cycle; a set that cannot be read makes every scanned skill vulnerability_unknown
+	var adb *advisory.Database
+	var adbErr error
+	if cfg.AdvisoryDir != "" {
+		if adb, adbErr = advisory.Load(cfg.AdvisoryDir); adbErr != nil {
+			w.logf("advisory set unreadable: failing closed, no skill is reported clean: %v", adbErr)
+		} else {
+			rep.AdvisorySet = adb.Digest
+		}
+	}
+
 	// digest every installed tree with a bounded worker pool
 	digests := make([]digestResult, len(inv.Items))
 	sem := make(chan struct{}, cfg.Workers)
@@ -260,7 +342,7 @@ func (w *Watcher) Cycle(ctx context.Context) (*Report, error) {
 	keep := map[string]bool{}
 	for i, it := range inv.Items {
 		keep[it.Key()] = true
-		res := w.check(ctx, st, it, digests[i], now)
+		res := w.check(ctx, st, it, digests[i], adb, adbErr, now)
 		rep.Items = append(rep.Items, res)
 	}
 	st.Forget(keep)
@@ -278,7 +360,7 @@ func (w *Watcher) Cycle(ctx context.Context) (*Report, error) {
 		rep.Delivery.Errors = append(rep.Delivery.Errors, e.Error())
 		w.logf("delivery: %v", e)
 	}
-	rep.Healthy = !rep.RevocationUnknown() && rep.Delivery.Pending == 0 && rep.Delivery.Failed == 0 && rep.EnforcementSuspended == ""
+	rep.Healthy = !rep.Unknown() && rep.Delivery.Pending == 0 && rep.Delivery.Failed == 0 && rep.EnforcementSuspended == ""
 	w.writeStatus(rep)
 	return rep, nil
 }
@@ -300,7 +382,7 @@ func (w *Watcher) writeStatus(rep *Report) {
 }
 
 // check decides the verdict of one item, emits its events and requests its quarantine.
-func (w *Watcher) check(ctx context.Context, st *state.State, it inventory.Item, d digestResult, now time.Time) ItemResult {
+func (w *Watcher) check(ctx context.Context, st *state.State, it inventory.Item, d digestResult, adb *advisory.Database, adbErr error, now time.Time) ItemResult {
 	cfg := w.cfg
 	res := ItemResult{Name: it.Name, Dir: it.Dir, Expected: it.TreeDigest, Observed: d.digest, Problems: it.Problems}
 	env := scope(it.Environment)
@@ -375,17 +457,119 @@ func (w *Watcher) check(ctx context.Context, st *state.State, it inventory.Item,
 			res.Verdict = VerdictRevocationUnknown
 		}
 	}
+
+	// 3. continuous trust: does skgate still stand behind the admission decision? (signed status, bound to decision, nonce, package, environment)
+	if cfg.Status != nil && it.Admitted {
+		w.reassess(ctx, mem, &res, it, ectx, decision, env, d.digest, now)
+	}
+
+	// 4. advisories published after admission, against the dependencies of the skill's signed SBOM
+	vulnerable := false
+	if cfg.AdvisoryDir != "" && it.Admitted {
+		vulnerable = w.advisories(&res, it, adb, adbErr)
+	}
 	mem.Observe(res.Verdict, d.digest, now)
 
-	// 3. enforcement: quarantine the package of an ADMITTED skill whose tree is not the admitted tree
-	if tampered && it.Admitted && cfg.Quarantiner != nil {
+	// 5. enforcement: quarantine the package of an ADMITTED skill whose tree is not the admitted tree, or (opt-in) that a serious advisory affects
+	if it.Admitted && cfg.Quarantiner != nil && (tampered || vulnerable) {
 		incident := ""
 		if len(res.Events) > 0 {
 			incident = res.Events[0]
 		}
-		res.Quarantine = w.quarantine(ctx, st, it, env, tenant, incident, res.Revocation, now)
+		reason := "skwatch: installed tree differs from the admitted tree digest"
+		if !tampered {
+			reason = "skwatch: advisory affects a dependency of the admitted SBOM: " + hitIDs(res.Advisories)
+		}
+		res.Quarantine = w.quarantine(ctx, st, it, env, tenant, incident, res.Revocation, reason, now)
 	}
 	return res
+}
+
+// reassess asks skgate for the signed status of the item's admission decision.
+func (w *Watcher) reassess(ctx context.Context, mem *state.Item, res *ItemResult, it inventory.Item, ectx event.Context, decision, env, observed string, now time.Time) {
+	if decision == "" {
+		res.DecisionError = "the skpm marker names no valid admission decision id"
+		worsen(res, VerdictReassessmentUnknown)
+		return
+	}
+	ans, err := w.cfg.Status.Check(ctx, decision, it.PackageDigest, env)
+	if err != nil {
+		res.DecisionError = err.Error()
+		worsen(res, VerdictReassessmentUnknown)
+		w.logf("%s: decision status unknown (failing closed): %v", it.Name, err)
+		return
+	}
+	res.Decision = ans.Status
+	switch ans.Status {
+	case reassess.StatusValid:
+	case reassess.StatusExpired:
+		// the decision outlived its TTL: skgate issues no new execution authorization for it; a re-admission is the normal lifecycle
+		w.logf("%s: admission decision %s expired: re-admission needed before the next run", it.Name, decision)
+	case reassess.StatusRevoked, reassess.StatusQuarantined:
+		v := VerdictRevoked
+		if ans.Status == reassess.StatusQuarantined {
+			v = VerdictQuarantined
+		}
+		worsen(res, v)
+		w.logf("%s: decision %s is %s at skgate (signed status)", it.Name, decision, ans.Status)
+		if mem.ShouldReport(event.KindSkillRevoked, ans.Status, now, w.cfg.Renotify) {
+			if id, err := w.emit(func() (*event.Event, error) {
+				return event.NewRevoked(ectx, observed, ans.Status == reassess.StatusQuarantined, now)
+			}, now); err == nil {
+				mem.MarkReported(event.KindSkillRevoked, ans.Status, id, now)
+				res.Events = append(res.Events, id)
+			} else {
+				w.logf("%s: revocation event not emitted: %v", it.Name, err)
+			}
+		}
+	default: // policy-superseded, not-allow, unknown
+		worsen(res, VerdictReassessmentRequired)
+		w.logf("%s: REASSESSMENT REQUIRED: decision %s is %s at skgate (signed status); the skill must be re-admitted under the policy in force", it.Name, decision, ans.Status)
+	}
+}
+
+// advisories re-scans the item's signed SBOM; it reports whether the item should be quarantined for an advisory.
+func (w *Watcher) advisories(res *ItemResult, it inventory.Item, adb *advisory.Database, adbErr error) bool {
+	if adbErr != nil {
+		res.AdvisoryError = "advisory set: " + adbErr.Error()
+		worsen(res, VerdictVulnerabilityUnknown)
+		return false
+	}
+	sb, err := advisory.LoadSBOM(w.cfg.EvidenceDir, w.cfg.EvidenceKeys, it.PackageDigest, it.TreeDigest)
+	if err != nil {
+		res.AdvisoryError = err.Error()
+		worsen(res, VerdictVulnerabilityUnknown)
+		w.logf("%s: vulnerability state unknown (failing closed): %v", it.Name, err)
+		return false
+	}
+	res.BOMDigest = sb.BOMDigest
+	res.Advisories = adb.Match(sb.Dependencies)
+	if len(res.Advisories) == 0 {
+		return false
+	}
+	worsen(res, VerdictVulnerable)
+	w.logf("%s: VULNERABLE: %s", it.Name, hitIDs(res.Advisories))
+	if !w.cfg.QuarantineOnAdvisory {
+		return false
+	}
+	for _, h := range res.Advisories {
+		switch h.Severity {
+		case "CRITICAL", "HIGH", "UNKNOWN":
+			return true
+		}
+	}
+	return false
+}
+
+func hitIDs(hits []advisory.Hit) string {
+	s := ""
+	for i, h := range hits {
+		if i > 0 {
+			s += ", "
+		}
+		s += h.ID + " (" + h.Dependency.Ecosystem + "/" + h.Dependency.Package + " " + h.Dependency.Version + ", " + h.Severity + ")"
+	}
+	return s
 }
 
 func (w *Watcher) emit(build func() (*event.Event, error), now time.Time) (string, error) {
@@ -404,7 +588,7 @@ func (w *Watcher) emit(build func() (*event.Event, error), now time.Time) (strin
 	return ev.ID, nil
 }
 
-func (w *Watcher) quarantine(ctx context.Context, st *state.State, it inventory.Item, env, tenant, eventID, revState string, now time.Time) string {
+func (w *Watcher) quarantine(ctx context.Context, st *state.State, it inventory.Item, env, tenant, eventID, revState, reason string, now time.Time) string {
 	cfg := w.cfg
 	if len(cfg.EnforceEnvironments) > 0 {
 		ok := false
@@ -430,7 +614,7 @@ func (w *Watcher) quarantine(ctx context.Context, st *state.State, it inventory.
 		return "skipped: rate limit"
 	}
 	status, err := cfg.Quarantiner.Quarantine(ctx, enforce.Request{Digest: it.PackageDigest, Environment: env, Tenant: tenant,
-		Reason: "skwatch: installed tree differs from the admitted tree digest", IncidentID: eventID})
+		Reason: reason, IncidentID: eventID})
 	st.QuarantineTimes = append(st.QuarantineTimes, now)
 	switch {
 	case err == nil:

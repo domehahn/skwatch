@@ -24,7 +24,9 @@ quarantine an admitted skill whose installed tree drifted. It also has one-shot 
 | Delivery: durable file spool first, then ADP ingest (`POST /v1/security/events/skwatch`, the DSSE envelope, verified by ADP) and/or a SIEM webhook (the DSSE envelope); retries transient failures, parks permanent refusals | implemented |
 | Enforcement: `--enforce quarantine` asks skgate (`POST /api/v1/quarantines`, security-reviewer token, tenant-aware) to quarantine the **package** of an admitted skill whose tree drifted; once per package, rate-limited, suspended on 401/403 | implemented, off by default |
 | `scan`: three regex rules (`SKW-001..003`), heuristic only, see limits | implemented |
-| skgate `/decisions` and skrun receipts as inventory sources, OSV re-scans | **not implemented** |
+| Continuous trust (E07): `--decision-status` re-checks the **signed** skgate decision status of every admitted skill each cycle (`pkg/reassess`: decision-key signature, decision id, per-request nonce, package digest, environment, 30 s freshness); `policy-superseded`, `not-allow` or an unknown decision → `reassessment_required`; `revoked`/`quarantined` found even before the feed delivers it; no trusted answer → `reassessment_unknown` (fail closed). Required with `--production` | implemented |
+| Advisory re-scan (E07): `--advisories <OSV dir>` re-scans the dependencies of each admitted skill's **signed** SBOM (`skil.skill-bom/v1` from its stored skil evidence, `--evidence-dir`, verified against `--evidence-key`, bound to package and tree digest) every cycle (`pkg/advisory`); a hit → `vulnerable`; no verifiable SBOM or an unreadable advisory set → `vulnerability_unknown`; `--quarantine-on-advisory` (with `--enforce quarantine`) asks skgate to quarantine on a CRITICAL/HIGH/unrated advisory | implemented |
+| Re-evaluation (a new `POST /api/v1/evaluate` with the stored evidence) after a policy change; skgate `/decisions` and skrun receipts as inventory sources; signed advisory feeds | **not implemented** (skwatch reports `reassessment_required`; re-admission is skpm's/ADP's) |
 | ADP kinds for threats, unknown skills, invalid trees | **not in ADP** (see "ADP") |
 
 Limits of the scanner: regular expressions find only literal, single-line patterns. Split, encoded or obfuscated instructions are not detected,
@@ -72,7 +74,27 @@ Each cycle:
    never revokes.
 6. **Deliver** the spool, write the state (0600) and the status file.
 
-Verdicts: `clean`, `drift`, `invalid_tree`, `unreadable`, `unverifiable`, `revoked`, `quarantined`, `revocation_unknown`.
+7. **Decision status** (`--decision-status`, required with `--production`): for each admitted skill, `GET /api/v1/decisions/{id}/status?nonce=`
+   with the security-reviewer token (`--status-token-env`, default `SKWATCH_SKGATE_TOKEN`; skgate serves the route to the roles runner and
+   security-reviewer since skgate `8e3891ad`) at `--skgate-url` (default: the feed URL). Only the signed envelope counts; it must verify with
+   the decision key (`--feed-key-file`) and be bound to the decision, to the nonce of this request, to the installed package digest and to
+   the environment, and be at most 30 s old. `valid` keeps the skill clean; `expired` is logged (a lifecycle fact: no new execution
+   authorization without re-admission); `policy-superseded`, `not-allow` and `unknown` are `reassessment_required`; `revoked` and
+   `quarantined` give the same verdicts and the same single `skill_revoked` event as the feed. Any failure is `reassessment_unknown`.
+8. **Advisories** (`--advisories`, `--evidence-dir`, `--evidence-key`): the advisory set is read once per cycle (its digest is in the report);
+   the stored admission evidence `<evidence-dir>/<64 hex of the package digest>.json` must verify against an evidence-provider key and name
+   the installed package and admitted tree digest; its SBOM must be bound to both and carry a correct `bom_digest` (skgate's rules). A
+   non-withdrawn OSV record that names a dependency's ecosystem and package and lists its version or contains it in a SEMVER/ECOSYSTEM range
+   makes the skill `vulnerable`; a version that cannot be compared with a range counts as affected.
+
+Verdicts: `clean`, `drift`, `invalid_tree`, `unreadable`, `unverifiable`, `revoked`, `quarantined`, `reassessment_required`, `vulnerable`, and the
+fail-closed unknowns `revocation_unknown`, `reassessment_unknown`, `vulnerability_unknown` (never clean; the cycle is unhealthy; `--once` exits 5
+when there is no confirmed finding). A confirmed finding always takes precedence over an unknown.
+
+Known limits: the advisory directory is not signed (its integrity is the operator's OSV mirror); ADP has no event kinds for
+`reassessment_required` or `vulnerable` yet (skillspec schema), so they are reported in the status file and the log, and a quarantine they
+cause reaches ADP as `skill_revoked` (rule `skwatch/quarantined`) via the feed in the next cycle; the evidence directory is filled by the
+installer (skpm does not store the evidence yet).
 
 ### Stopping running jobs
 
@@ -116,8 +138,8 @@ schema violation).
 
 ### `--once` exit codes
 
-0 clean and healthy, 1 error (no verdict), 2 findings, 3 delivery failed, 4 findings and delivery failed, 5 no finding but the revocation
-state is stale or unknown (fail closed).
+0 clean and healthy, 1 error (no verdict), 2 findings, 3 delivery failed, 4 findings and delivery failed, 5 no finding but the revocation,
+decision-status or vulnerability state is stale or unknown (fail closed).
 
 ## One-shot commands
 
