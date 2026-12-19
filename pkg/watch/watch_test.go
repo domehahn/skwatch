@@ -43,6 +43,11 @@ type fakeSkgate struct {
 	quarantines []map[string]any
 	auth        []string
 	qStatus     int
+	// signed decision status (continuous_trust_test.go): decision id -> status; statusDigest/statusEnv are what the answers are about
+	statuses     map[string]string
+	statusDigest string
+	statusEnv    string
+	statusForged bool
 }
 
 func newFakeSkgate() *fakeSkgate {
@@ -97,6 +102,8 @@ func (g *fakeSkgate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"head": head, "through": head, "signed_feed": revfeed.Envelope{
 			Payload: base64.StdEncoding.EncodeToString(payload), PayloadType: revfeed.PayloadType,
 			Signatures: []revfeed.Signature{{KeyID: "k", Sig: base64.StdEncoding.EncodeToString(sig)}}}})
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/decisions/") && strings.HasSuffix(r.URL.Path, "/status"):
+		g.serveStatus(w, r)
 	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/quarantines":
 		if r.Header.Get("Authorization") != "Bearer reviewer-token" {
 			w.WriteHeader(403)

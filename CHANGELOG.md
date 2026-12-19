@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.0 (E07): continuous trust
+
+### Added
+
+- `pkg/reassess`, `watch --decision-status` (required with `--production`): each cycle re-checks the signed skgate decision status of every
+  admitted skill (decision-key DSSE, decision id, per-request nonce, package digest, environment, 30 s freshness, strict decoding). A policy
+  change (`policy-superseded`, skgate `8e3891ad`), `not-allow` or an unknown decision is `reassessment_required`; a revocation or quarantine
+  is found before the feed delivers it; no trusted answer is `reassessment_unknown` (fail closed).
+- `pkg/advisory`, `watch --advisories --evidence-dir --evidence-key [--quarantine-on-advisory]`: each cycle re-scans the dependencies of the
+  signed per-skill SBOM (`skil.skill-bom/v1` inside the stored, DSSE-verified skil evidence, bound to package and tree digest, `bom_digest`
+  recomputed) against an OSV directory; `vulnerable` / `vulnerability_unknown`; optional quarantine on CRITICAL/HIGH/unrated advisories.
+  Verified against a real skil `366de44` evidence envelope (`pkg/advisory/testdata`).
+- `Report.Unknown()`; `--once` exit 5 covers every fail-closed unknown.
+
 ## 0.3.0 (WP8): watcher, signed security events, quarantine requests
 
 ### Added

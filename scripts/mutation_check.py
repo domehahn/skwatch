@@ -4,6 +4,7 @@
 usage: scripts/mutation_check.py
 Exit status 0 only if every mutation was killed (a test failed) and every file was restored byte for byte.
 """
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -46,9 +47,9 @@ M = [
     ("event: withdrawn kind accepted", "pkg/event/event.go", "case e.Kind != KindDriftDetected && e.Kind != KindSkillRevoked:", "case false:", "./pkg/event"),
     ("event: transit version not pinned", "pkg/event/transit.go", "if parts[1] != \"v\"+strconv.Itoa(t.version) {", "if false {", "./pkg/event"),
     # WP8: watcher
-    ("watch: drift never quarantined", "pkg/watch/watch.go", "if tampered && it.Admitted && cfg.Quarantiner != nil {", "if tampered && it.Admitted && cfg.Quarantiner != nil && false {", "./pkg/watch"),
+    ("watch: drift never quarantined", "pkg/watch/watch.go", "if it.Admitted && cfg.Quarantiner != nil && (tampered || vulnerable) {", "if it.Admitted && cfg.Quarantiner != nil && vulnerable {", "./pkg/watch"),
     ("watch: quarantine repeated", "pkg/watch/watch.go", "if q, done := st.Quarantines[key]; done {", "if q, done := st.Quarantines[key]; done && false {", "./pkg/watch"),
-    ("watch: unadmitted skill quarantined", "pkg/watch/watch.go", "if tampered && it.Admitted && cfg.Quarantiner != nil {", "if tampered && cfg.Quarantiner != nil {", "./pkg/watch"),
+    ("watch: unadmitted skill quarantined", "pkg/watch/watch.go", "if it.Admitted && cfg.Quarantiner != nil && (tampered || vulnerable) {", "if cfg.Quarantiner != nil && (tampered || vulnerable) {", "./pkg/watch"),
     ("watch: drift event repeated every cycle", "pkg/watch/watch.go", "if mem.ShouldReport(event.KindDriftDetected, d.digest, now, cfg.Renotify) {", "if true {", "./pkg/watch"),
     ("revocation: stale state answers clear", "pkg/revocation/revocation.go", "if !st.Fresh {\n\t\treturn Unknown", "if !st.Fresh && false {\n\t\treturn Unknown", "./pkg/watch"),
     ("enforce: redirects followed", "pkg/enforce/enforce.go", "return http.ErrUseLastResponse", "return nil", "./pkg/enforce"),
@@ -56,6 +57,30 @@ M = [
     ("sink: ADP gets the bare payload by default", "pkg/sink/sink.go", "\tif a.BarePayload {\n\t\treturn payload, nil", "\tif true {\n\t\treturn payload, nil", "./pkg/sink"),
     ("sink: ADP envelope not bound to the payload", "pkg/sink/sink.go", "if env.Payload != base64.StdEncoding.EncodeToString(payload) || len(env.Signatures) == 0 {", "if false {", "./pkg/sink"),
     ("cli: bare ADP payload allowed in production", "cmd/skwatch/watch.go", "if *adpBare && *production {", "if false {", "./cmd/skwatch"),
+    # E07: continuous trust (signed decision status, advisory re-scan)
+    ("E07 reassess: signature not checked", "pkg/reassess/reassess.go", "\tif !signed {\n\t\treturn Answer{}, ErrSignature", "\tif !signed && false {\n\t\treturn Answer{}, ErrSignature", "./pkg/reassess"),
+    ("E07 reassess: nonce not bound", "pkg/reassess/reassess.go", "p.Nonce == \"\" || p.Nonce != nonce", "p.Nonce == \"\"", "./pkg/reassess"),
+    ("E07 reassess: package not bound", "pkg/reassess/reassess.go", "if wantDigest != \"\" && p.ArtifactDigest != wantDigest {", "if false {", "./pkg/reassess"),
+    ("E07 reassess: environment not bound", "pkg/reassess/reassess.go", "if wantEnv != \"\" && p.Environment != \"\" && p.Environment != wantEnv {", "if false {", "./pkg/reassess"),
+    ("E07 reassess: stale answer accepted", "pkg/reassess/reassess.go", "case now.Sub(issued) > Freshness || !now.Before(expires.Add(MaxSkew)) || expires.Sub(issued) > Freshness:", "case false && expires.IsZero():", "./pkg/reassess"),
+    ("E07 reassess: unknown members accepted", "pkg/reassess/reassess.go", "\tdec.DisallowUnknownFields()\n\tif err := dec.Decode(&p)", "\tif err := dec.Decode(&p)", "./pkg/reassess"),
+    ("E07 reassess: valid flag not cross-checked", "pkg/reassess/reassess.go", "if p.Valid != (p.Status == StatusValid) {", "if false {", "./pkg/reassess"),
+    ("E07 watch: policy-superseded counted clean", "pkg/watch/watch.go", "\tdefault: // policy-superseded, not-allow, unknown\n\t\tworsen(res, VerdictReassessmentRequired)", "\tdefault: // policy-superseded, not-allow, unknown\n\t\t_ = VerdictReassessmentRequired", "./pkg/watch"),
+    ("E07 watch: status error counted clean", "pkg/watch/watch.go", "\t\tres.DecisionError = err.Error()\n\t\tworsen(res, VerdictReassessmentUnknown)", "\t\tres.DecisionError = err.Error()", "./pkg/watch"),
+    ("E07 watch: status revocation ignored", "pkg/watch/watch.go", "\t\tworsen(res, v)\n", "\t\t_ = v\n", "./pkg/watch"),
+    ("E07 watch: unknown hides a finding", "pkg/watch/watch.go", "case unknownVerdicts[res.Verdict] && !unknownVerdicts[v]:", "case false:", "./pkg/watch"),
+    ("E07 watch: unknown counts healthy", "pkg/watch/watch.go", "rep.Healthy = !rep.Unknown() &&", "rep.Healthy = !rep.RevocationUnknown() &&", "./pkg/watch"),
+    ("E07 watch: advisory hit counted clean", "pkg/watch/watch.go", "\tworsen(res, VerdictVulnerable)", "\t_ = VerdictVulnerable", "./pkg/watch"),
+    ("E07 watch: missing SBOM counted clean", "pkg/watch/watch.go", "\t\tres.AdvisoryError = err.Error()\n\t\tworsen(res, VerdictVulnerabilityUnknown)", "\t\tres.AdvisoryError = err.Error()", "./pkg/watch"),
+    ("E07 watch: advisory quarantine without opt-in", "pkg/watch/watch.go", "\tif !w.cfg.QuarantineOnAdvisory {\n\t\treturn false", "\tif false {\n\t\treturn false", "./pkg/watch"),
+    ("E07 advisory: evidence signature not checked", "pkg/advisory/advisory.go", "\tif !signed {\n\t\treturn SBOM{}, fmt.Errorf(\"%w: not signed", "\tif !signed && false {\n\t\treturn SBOM{}, fmt.Errorf(\"%w: not signed", "./pkg/advisory"),
+    ("E07 advisory: evidence subject not bound", "pkg/advisory/advisory.go", "if ev.Subject.Digest != packageDigest || ev.Subject.TreeDigest != treeDigest {", "if false {", "./pkg/advisory"),
+    ("E07 advisory: sbom not bound", "pkg/advisory/advisory.go", "case b.PackageDigest != packageDigest || b.TreeDigest != treeDigest:", "case false:", "./pkg/advisory"),
+    ("E07 advisory: bom_digest not recomputed", "pkg/advisory/advisory.go", "if \"sha256:\"+hex.EncodeToString(sum[:]) != b.BOMDigest {", "if sum[0] == 0 && false {", "./pkg/advisory"),
+    ("E07 advisory: withdrawn records matched", "pkg/advisory/advisory.go", "\t\tif o.Withdrawn != \"\" {\n\t\t\tcontinue", "\t\tif false {\n\t\t\tcontinue", "./pkg/advisory"),
+    ("E07 advisory: uncomparable version not affected", "pkg/advisory/advisory.go", "\t\tif !comparable {\n\t\t\treturn \"version \" + v", "\t\tif !comparable && false {\n\t\t\treturn \"version \" + v", "./pkg/advisory"),
+    ("E07 advisory: broken record skipped", "pkg/advisory/advisory.go", "\t\t\treturn fmt.Errorf(\"advisory: %s is not an OSV record: %v\", p, err)", "\t\t\treturn nil", "./pkg/advisory"),
+    ("E07 cli: production without status re-check", "cmd/skwatch/watch.go", "if *production && !*decisionStatus {", "if false {", "./cmd/skwatch"),
 ]
 
 
@@ -73,7 +98,10 @@ def apply(edits):
 
 def main():
     killed = survived = 0
+    only = os.environ.get("MUT_ONLY", "")
     for name, f, old, new, sel in M:
+        if only and not name.startswith(only):
+            continue
         edits = f if isinstance(f, list) else [(f, old, new)]
         saved, err = apply(edits)
         if err:
@@ -97,7 +125,7 @@ def main():
         else:
             print(f"SURVIVED {name}")
             survived += 1
-    print(f"{killed} killed, {survived} survived/broken, {len(M)} total")
+    print(f"{killed} killed, {survived} survived/broken")
     sys.exit(0 if survived == 0 else 1)
 
 

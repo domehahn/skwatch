@@ -117,22 +117,30 @@ func TestWatchOnceCleanThenDriftWithSignedEventToADP(t *testing.T) {
 func TestWatchConfigurationRefusals(t *testing.T) {
 	p := newCLIProject(t)
 	for name, args := range map[string][]string{
-		"no key":              {"watch", "--once", "--project-dir", p.dir, "--spool", p.spool, "--state", p.state, "--no-revocation-feed"},
-		"no feed, no opt-out": {"watch", "--once", "--project-dir", p.dir, "--spool", p.spool, "--state", p.state, "--sign-key-file", p.keyFile},
-		"production file key": append(p.args(), "--production"),
-		"enforce revoke":      append(p.args(), "--enforce", "revoke"),
-		"enforce no token":    append(p.args(), "--enforce", "quarantine", "--skgate-url", "https://skgate.example"),
-		"adp no key":          append(p.args(), "--adp-url", "https://adp.example"),
-		"bare without adp":    append(p.args(), "--adp-bare-payload"),
-		"bare in production":  append(p.args(), "--production", "--adp-bare-payload", "--adp-url", "https://adp.example"),
-		"feed max age":        {"watch", "--once", "--project-dir", p.dir, "--spool", p.spool, "--state", p.state, "--sign-key-file", p.keyFile, "--revocation-feed", "https://g.example", "--feed-gate-id", "g", "--feed-key-file", p.pubFile, "--feed-max-age", "48h"},
-		"feed plain http":     {"watch", "--once", "--project-dir", p.dir, "--spool", p.spool, "--state", p.state, "--sign-key-file", p.keyFile, "--revocation-feed", "http://g.example", "--feed-gate-id", "g", "--feed-key-file", p.pubFile},
+		"no key":                              {"watch", "--once", "--project-dir", p.dir, "--spool", p.spool, "--state", p.state, "--no-revocation-feed"},
+		"no feed, no opt-out":                 {"watch", "--once", "--project-dir", p.dir, "--spool", p.spool, "--state", p.state, "--sign-key-file", p.keyFile},
+		"production file key":                 append(p.args(), "--production"),
+		"enforce revoke":                      append(p.args(), "--enforce", "revoke"),
+		"enforce no token":                    append(p.args(), "--enforce", "quarantine", "--skgate-url", "https://skgate.example"),
+		"adp no key":                          append(p.args(), "--adp-url", "https://adp.example"),
+		"bare without adp":                    append(p.args(), "--adp-bare-payload"),
+		"bare in production":                  append(p.args(), "--production", "--adp-bare-payload", "--adp-url", "https://adp.example"),
+		"feed max age":                        {"watch", "--once", "--project-dir", p.dir, "--spool", p.spool, "--state", p.state, "--sign-key-file", p.keyFile, "--revocation-feed", "https://g.example", "--feed-gate-id", "g", "--feed-key-file", p.pubFile, "--feed-max-age", "48h"},
+		"status without key":                  append(p.args(), "--decision-status", "--skgate-url", "https://skgate.example"),
+		"status no token":                     {"watch", "--once", "--project-dir", p.dir, "--spool", p.spool, "--state", p.state, "--sign-key-file", p.keyFile, "--revocation-feed", "https://g.example", "--feed-gate-id", "g", "--feed-key-file", p.pubFile, "--decision-status"},
+		"advisories, no keys":                 append(p.args(), "--advisories", t.TempDir(), "--evidence-dir", t.TempDir()),
+		"advisory quarantine without enforce": append(p.args(), "--advisories", t.TempDir(), "--evidence-dir", t.TempDir(), "--evidence-key", p.pubFile, "--quarantine-on-advisory"),
+		"feed plain http":                     {"watch", "--once", "--project-dir", p.dir, "--spool", p.spool, "--state", p.state, "--sign-key-file", p.keyFile, "--revocation-feed", "http://g.example", "--feed-gate-id", "g", "--feed-key-file", p.pubFile},
 	} {
 		t.Setenv("SKWATCH_ADP_INGEST_KEY", "")
 		t.Setenv("SKWATCH_SKGATE_TOKEN", "")
 		if rc, _, _ := do(args...); rc != exitError {
 			t.Errorf("%s: rc=%d", name, rc)
 		}
+	}
+	// production without the signed decision-status re-check is refused for its own reason, before any key is loaded
+	if rc, _, e := do(append(p.args(), "--production")...); rc != exitError || !strings.Contains(e, "--production requires --decision-status") {
+		t.Errorf("production without status: rc=%d %s", rc, e)
 	}
 	// the bare ADP payload is refused in production for its own reason, before any key is loaded
 	if rc, _, e := do(append(p.args(), "--production", "--adp-bare-payload", "--adp-url", "https://adp.example")...); rc != exitError || !strings.Contains(e, "--production refuses --adp-bare-payload") {
